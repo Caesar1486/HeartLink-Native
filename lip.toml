@@ -1,0 +1,22 @@
+format = 4
+id = "github.com/Caesar1486/HeartLink"
+version = "26.60.0"
+
+[info]
+name = "HeartLink"
+description = "关系与亲密度系统：绑定、称号、每日奖励、头顶显示 / Relationship system for LeviLamina"
+tags = ["platform:levilamina", "type:mod", "relationship"]
+
+[[variants.""]]
+side = "server"
+platform = "win-x64"
+
+[variants."".deps]
+"github.com/LiteLDev/LeviLamina" = "26.60.*"
+
+[[variants."".assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/HeartLink-server-windows-x64.zip"]
+place = [{ src = "HeartLink/", dest = "mods/HeartLink/" }]
+
+preserve_files = ["mods/HeartLink/config.json"]
