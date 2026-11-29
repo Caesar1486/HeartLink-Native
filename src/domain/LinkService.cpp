@@ -1,0 +1,218 @@
+#include "domain/LinkService.h"
+
+#include "mc/world/actor/player/Player.h"
+#include "mc/world/level/Level.h"
+
+#include <chrono>
+#include <vector>
+
+#include "ll/api/service/Bedrock.h"
+
+namespace heartlink::domain {
+
+namespace {
+
+::Player* findPlayerByXuid(::Level& level, std::string const& xuid) {
+    for (auto* actor : level.getRuntimeActorList()) {
+        if (actor == nullptr || !actor->isPlayer()) continue;
+        auto* p = static_cast<::Player*>(actor);
+        if (p->getXuid() == xuid) return p;
+    }
+    return nullptr;
+}
+
+long long nowSeconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+} // namespace
+
+LinkService::LinkService(std::filesystem::path root, infra::Log* log)
+: mRoot(std::move(root)),
+  mLog(log),
+  mConfigFile(mRoot / "config.json", log),
+  mStore(mRoot / "data" / "links.json", log) {}
+
+void LinkService::reload() {
+    auto normalized = mConfigFile.load();
+    mConfig         = normalized.config;
+    mStore.load();
+    if (mLog) {
+        mLog->info("关系系统：上限 " + std::to_string(mConfig.maxPartners) + " 条/人，附近 " +
+                   std::to_string(mConfig.proximityRadius) + " 格内每分钟 +" +
+                   std::to_string(mConfig.intimacyPerMinute) + " 亲密度");
+    }
+}
+
+Outcome LinkService::bind(::Player& player, std::string const& targetName, std::string const& type) {
+    if (!mConfig.enabled) return {false, "关系系统已关闭"};
+    if (!core::typeAllowed(mConfig.allowedTypes, type)) {
+        return {false, "不支持的关系类型：" + type};
+    }
+
+    auto level = ll::service::getLevel();
+    if (!level) return {false, "服务器世界未加载"};
+
+    auto* target = level->getPlayer(targetName);
+    if (!target) return {false, "找不到在线玩家：" + targetName};
+    if (target->getXuid() == player.getXuid()) return {false, "不能和自己绑定"};
+
+    if (mStore.find(player.getXuid(), target->getXuid())) return {false, "你们已经有一条关系了"};
+    if (mStore.countFor(player.getXuid()) >= static_cast<std::size_t>(mConfig.maxPartners)) {
+        return {false, "你的关系数已满（" + std::to_string(mConfig.maxPartners) + " 条），先解除一条"};
+    }
+    if (mStore.countFor(target->getXuid()) >= static_cast<std::size_t>(mConfig.maxPartners)) {
+        return {false, target->getRealName() + " 的关系数已满"};
+    }
+
+    core::Link link;
+    link.a    = player.getXuid() < target->getXuid() ? player.getXuid() : target->getXuid();
+    link.b    = player.getXuid() < target->getXuid() ? target->getXuid() : player.getXuid();
+    link.type = type;
+    link.since = nowSeconds();
+    mStore.upsert(link);
+    mStore.save();
+
+    refreshTag(player, &link);
+    refreshTag(*target, &link);
+
+    player.sendMessage("[关系] 与 " + target->getRealName() + " 绑定了「" + type + "」");
+    target->sendMessage("[关系] " + player.getRealName() + " 与你绑定了「" + type + "」");
+    return {true, "已绑定「" + type + "」：对方 " + target->getRealName()};
+}
+
+Outcome LinkService::unbind(::Player& player, std::string const& targetName) {
+    auto level = ll::service::getLevel();
+    if (!level) return {false, "服务器世界未加载"};
+    auto* target = level->getPlayer(targetName);
+    if (!target) return {false, "找不到在线玩家：" + targetName};
+
+    if (!mStore.erase(player.getXuid(), target->getXuid())) return {false, "你们之间没有关系"};
+    mStore.save();
+
+    refreshTag(player, nullptr);
+    refreshTag(*target, nullptr);
+    return {true, "已解除与 " + target->getRealName() + " 的关系"};
+}
+
+Outcome LinkService::claimDaily(::Player& player) {
+    if (!mConfig.enabled) return {false, "关系系统已关闭"};
+
+    auto links = mStore.forPlayer(player.getXuid());
+    if (links.empty()) return {false, "还没有关系，先 /gx bind 一位"};
+
+    long long const now = nowSeconds();
+    int             claimed = 0;
+    for (auto& link : links) {
+        if (now - link.lastDaily < mConfig.dailyCooldownSeconds) continue;
+        auto outcome = mGiver.give(player, {{mConfig.dailyItem, mConfig.dailyCount}});
+        if (!outcome.ok) return {false, outcome.message};
+        link.lastDaily = now;
+        mStore.upsert(link);
+        ++claimed;
+    }
+    if (claimed == 0) {
+        long long wait = mConfig.dailyCooldownSeconds - (now - links.front().lastDaily);
+        return {false, "今日奖励已领过，还需等待 " + std::to_string(wait / 60 + 1) + " 分钟"};
+    }
+    mStore.save();
+    return {true, "领取了 " + std::to_string(claimed) + " 份关系奖励（" + mConfig.dailyItem + " ×" +
+                      std::to_string(mConfig.dailyCount) + "）"};
+}
+
+std::string LinkService::describe(::Player& player) {
+    auto links = mStore.forPlayer(player.getXuid());
+    if (links.empty()) return "当前没有任何关系。用 /gx bind <玩家> <类型> 建立第一条。";
+
+    auto level = ll::service::getLevel();
+    std::string out = "关系列表（" + std::to_string(links.size()) + "/" + std::to_string(mConfig.maxPartners) +
+                      "）：\n";
+    for (auto const& link : links) {
+        std::string const otherXuid = link.a == player.getXuid() ? link.b : link.a;
+        std::string otherName       = otherXuid;
+        if (level) {
+            if (auto* other = findPlayerByXuid(*level, otherXuid)) otherName = other->getRealName();
+        }
+        out += "- 「" + link.type + "」" + otherName + " · 亲密度 " + std::to_string(link.intimacy) + " · Lv" +
+               std::to_string(core::levelFor(link.intimacy)) + " · " +
+               core::titleFor(mConfig.titles, link.intimacy) + "\n";
+    }
+    return out;
+}
+
+void LinkService::refreshTag(::Player& player, core::Link const* link) {
+    std::string base = player.getRealName();
+    if (link == nullptr) {
+        player.setNameTag(base);
+        return;
+    }
+    auto title = core::titleFor(mConfig.titles, link->intimacy);
+    if (title.empty()) {
+        player.setNameTag(base);
+        return;
+    }
+    player.setNameTag("[" + title + " Lv" + std::to_string(core::levelFor(link->intimacy)) + "] " + base);
+}
+
+void LinkService::onJoin(::Player& player) {
+    auto links = mStore.forPlayer(player.getXuid());
+    if (links.empty()) return;
+    core::Link* best = nullptr;
+    for (auto& link : links) {
+        if (best == nullptr || link.intimacy > best->intimacy) best = &link;
+    }
+    refreshTag(player, best);
+}
+
+void LinkService::onLeave(::Player& player) { (void)player; }
+
+void LinkService::tick() {
+    if (!mConfig.enabled) return;
+    if (++mTicks < 1200) return; // 一分钟一次
+    mTicks = 0;
+    auto level = ll::service::getLevel();
+    if (!level) return;
+    accumulate(*level);
+}
+
+void LinkService::accumulate(::Level& level) {
+    std::vector<::Player*> online;
+    for (auto* actor : level.getRuntimeActorList()) {
+        if (actor == nullptr || !actor->isPlayer()) continue;
+        online.push_back(static_cast<::Player*>(actor));
+    }
+
+    std::unordered_map<std::string, ::Player*> byXuid;
+    for (auto* p : online) byXuid[p->getXuid()] = p;
+
+    for (auto const& player : online) {
+        for (auto link : mStore.forPlayer(player->getXuid())) {
+            std::string const otherXuid = link.a == player->getXuid() ? link.b : link.a;
+            auto              it        = byXuid.find(otherXuid);
+            if (it == byXuid.end()) continue;
+
+            auto const& positions = player->getPosition();
+            auto const& otherPos  = it->second->getPosition();
+            if (core::distSq2D(positions.x, positions.z, otherPos.x, otherPos.z) >
+                static_cast<long long>(mConfig.proximityRadius) * mConfig.proximityRadius) {
+                continue;
+            }
+
+            link.intimacy += mConfig.intimacyPerMinute;
+            mStore.upsert(link);
+        }
+    }
+    mStore.save();
+
+    for (auto* p : online) {
+        auto links = mStore.forPlayer(p->getXuid());
+        core::Link* best = nullptr;
+        for (auto& link : links) {
+            if (best == nullptr || link.intimacy > best->intimacy) best = &link;
+        }
+        refreshTag(*p, best);
+    }
+}
+
+} // namespace heartlink::domain
