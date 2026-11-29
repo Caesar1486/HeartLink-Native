@@ -41,6 +41,7 @@ public:
 
 private:
     void refreshTag(::Player& player, core::Link const* link);
+    void refreshBest(::Player& player);
     void accumulate(::Level& level);
 
     std::filesystem::path mRoot;

@@ -74,8 +74,8 @@ Outcome LinkService::bind(::Player& player, std::string const& targetName, std::
     mStore.upsert(link);
     mStore.save();
 
-    refreshTag(player, &link);
-    refreshTag(*target, &link);
+    refreshBest(player);
+    refreshBest(*target);
 
     player.sendMessage("[关系] 与 " + target->getRealName() + " 绑定了「" + type + "」");
     target->sendMessage("[关系] " + player.getRealName() + " 与你绑定了「" + type + "」");
@@ -91,8 +91,8 @@ Outcome LinkService::unbind(::Player& player, std::string const& targetName) {
     if (!mStore.erase(player.getXuid(), target->getXuid())) return {false, "你们之间没有关系"};
     mStore.save();
 
-    refreshTag(player, nullptr);
-    refreshTag(*target, nullptr);
+    refreshBest(player);
+    refreshBest(*target);
     return {true, "已解除与 " + target->getRealName() + " 的关系"};
 }
 
@@ -103,22 +103,37 @@ Outcome LinkService::claimDaily(::Player& player) {
     if (links.empty()) return {false, "还没有关系，先 /gx bind 一位"};
 
     long long const now = nowSeconds();
-    int             claimed = 0;
-    for (auto& link : links) {
-        if (now - link.lastDaily < mConfig.dailyCooldownSeconds) continue;
-        auto outcome = mGiver.give(player, {{mConfig.dailyItem, mConfig.dailyCount}});
-        if (!outcome.ok) return {false, outcome.message};
+
+    std::vector<core::Link> claimable;
+    long long               waitSeconds = -1;
+    for (auto const& link : links) {
+        long long const elapsed = now - link.lastDaily;
+        if (elapsed >= mConfig.dailyCooldownSeconds) {
+            claimable.push_back(link);
+        } else if (waitSeconds < 0 || mConfig.dailyCooldownSeconds - elapsed < waitSeconds) {
+            waitSeconds = mConfig.dailyCooldownSeconds - elapsed;
+        }
+    }
+    if (claimable.empty()) {
+        return {false, "今日奖励已领过，还需等待 " + std::to_string(waitSeconds / 60 + 1) + " 分钟"};
+    }
+
+    // 一次性把 N 份奖励打包成 N 组物品再发：先校验容量与物品 id，失败时一份都不发，不会出现“给了半份还没记账”。
+    std::vector<core::ItemSpec> parcels;
+    parcels.reserve(claimable.size());
+    for (std::size_t i = 0; i < claimable.size(); ++i) {
+        parcels.push_back({mConfig.dailyItem, mConfig.dailyCount});
+    }
+    auto outcome = mGiver.give(player, parcels);
+    if (!outcome.ok) return {false, outcome.message};
+
+    for (auto& link : claimable) {
         link.lastDaily = now;
         mStore.upsert(link);
-        ++claimed;
-    }
-    if (claimed == 0) {
-        long long wait = mConfig.dailyCooldownSeconds - (now - links.front().lastDaily);
-        return {false, "今日奖励已领过，还需等待 " + std::to_string(wait / 60 + 1) + " 分钟"};
     }
     mStore.save();
-    return {true, "领取了 " + std::to_string(claimed) + " 份关系奖励（" + mConfig.dailyItem + " ×" +
-                      std::to_string(mConfig.dailyCount) + "）"};
+    return {true, "领取了 " + std::to_string(claimable.size()) + " 份关系奖励（" + mConfig.dailyItem + " × " +
+                      std::to_string(mConfig.dailyCount * static_cast<int>(claimable.size())) + "）"};
 }
 
 std::string LinkService::describe(::Player& player) {
@@ -138,6 +153,7 @@ std::string LinkService::describe(::Player& player) {
                std::to_string(core::levelFor(link.intimacy)) + " · " +
                core::titleFor(mConfig.titles, link.intimacy) + "\n";
     }
+    if (!out.empty() && out.back() == '\n') out.pop_back();
     return out;
 }
 
@@ -171,6 +187,15 @@ void LinkService::onLeave(::Player& player) {
     mStore.save(); // 离服是最稳妥的落盘点：避免玩家刚攒的亲密度因重启丢失
 }
 
+void LinkService::refreshBest(::Player& player) {
+    auto        links = mStore.forPlayer(player.getXuid());
+    core::Link* best  = nullptr;
+    for (auto& link : links) {
+        if (best == nullptr || link.intimacy > best->intimacy) best = &link;
+    }
+    refreshTag(player, best);
+}
+
 void LinkService::tick() {
     if (!mConfig.enabled) return;
     if (++mTicks < 1200) return; // 一分钟一次
@@ -190,6 +215,7 @@ void LinkService::accumulate(::Level& level) {
 
     long long const radiusSq = static_cast<long long>(mConfig.proximityRadius) * mConfig.proximityRadius;
     bool            changed  = false;
+    std::vector<std::string> touched; // 只刷新真的涨了亲密度的玩家，别把全服名牌重算一遍
 
     // 一条关系只算一次：遍历全部关系（O(L)），两个端点都在线才比较距离，避免双向重复计数。
     for (auto const& entry : mStore.all()) {
@@ -204,6 +230,8 @@ void LinkService::accumulate(::Level& level) {
 
         link.intimacy += mConfig.intimacyPerMinute;
         mStore.upsert(link);
+        touched.push_back(link.a);
+        touched.push_back(link.b);
         changed = true;
     }
 
@@ -213,13 +241,16 @@ void LinkService::accumulate(::Level& level) {
         mStore.save();
     }
 
-    for (auto* p : online) {
-        auto links = mStore.forPlayer(p->getXuid());
-        core::Link* best = nullptr;
+    for (auto const& xuid : touched) {
+        auto it = byXuid.find(xuid);
+        if (it == byXuid.end()) continue;
+
+        auto        links = mStore.forPlayer(xuid);
+        core::Link* best  = nullptr;
         for (auto& link : links) {
             if (best == nullptr || link.intimacy > best->intimacy) best = &link;
         }
-        refreshTag(*p, best);
+        refreshTag(*it->second, best);
     }
 }
 
