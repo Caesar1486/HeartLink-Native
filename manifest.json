@@ -1,7 +1,7 @@
 {
     "name": "HeartLink",
     "entry": "HeartLink.dll",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "type": "native",
     "author": "忧渊 (Caesar1486)",
     "description": "HeartLink - 关系系统：绑定关系、亲密度等级与称号、每日奖励、头顶称号显示"
