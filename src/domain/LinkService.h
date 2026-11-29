@@ -50,6 +50,7 @@ private:
     infra::ItemGiver      mGiver;
     core::RelationConfig  mConfig;
     int                   mTicks{0};
+    int                   mFlushTicks{0};
 };
 
 } // namespace heartlink::domain

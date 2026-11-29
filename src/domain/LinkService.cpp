@@ -165,7 +165,11 @@ void LinkService::onJoin(::Player& player) {
     refreshTag(player, best);
 }
 
-void LinkService::onLeave(::Player& player) { (void)player; }
+void LinkService::onLeave(::Player& player) {
+    (void)player;
+    mFlushTicks = 0;
+    mStore.save(); // 离服是最稳妥的落盘点：避免玩家刚攒的亲密度因重启丢失
+}
 
 void LinkService::tick() {
     if (!mConfig.enabled) return;
@@ -177,33 +181,37 @@ void LinkService::tick() {
 }
 
 void LinkService::accumulate(::Level& level) {
-    std::vector<::Player*> online;
+    std::unordered_map<std::string, ::Player*> byXuid;
     for (auto* actor : level.getRuntimeActorList()) {
         if (actor == nullptr || !actor->isPlayer()) continue;
-        online.push_back(static_cast<::Player*>(actor));
+        auto* p = static_cast<::Player*>(actor);
+        byXuid[p->getXuid()] = p;
     }
 
-    std::unordered_map<std::string, ::Player*> byXuid;
-    for (auto* p : online) byXuid[p->getXuid()] = p;
+    long long const radiusSq = static_cast<long long>(mConfig.proximityRadius) * mConfig.proximityRadius;
+    bool            changed  = false;
 
-    for (auto const& player : online) {
-        for (auto link : mStore.forPlayer(player->getXuid())) {
-            std::string const otherXuid = link.a == player->getXuid() ? link.b : link.a;
-            auto              it        = byXuid.find(otherXuid);
-            if (it == byXuid.end()) continue;
+    // 一条关系只算一次：遍历全部关系（O(L)），两个端点都在线才比较距离，避免双向重复计数。
+    for (auto const& entry : mStore.all()) {
+        core::Link link = entry.second;
+        auto      aIt   = byXuid.find(link.a);
+        auto      bIt   = byXuid.find(link.b);
+        if (aIt == byXuid.end() || bIt == byXuid.end()) continue;
 
-            auto const& positions = player->getPosition();
-            auto const& otherPos  = it->second->getPosition();
-            if (core::distSq2D(positions.x, positions.z, otherPos.x, otherPos.z) >
-                static_cast<long long>(mConfig.proximityRadius) * mConfig.proximityRadius) {
-                continue;
-            }
+        auto const& pa = aIt->second->getPosition();
+        auto const& pb = bIt->second->getPosition();
+        if (core::distSq2D(pa.x, pa.z, pb.x, pb.z) > radiusSq) continue;
 
-            link.intimacy += mConfig.intimacyPerMinute;
-            mStore.upsert(link);
-        }
+        link.intimacy += mConfig.intimacyPerMinute;
+        mStore.upsert(link);
+        changed = true;
     }
-    mStore.save();
+
+    // 写盘节流：内存为准，每 5 分钟落一次盘；绑定/解绑/领奖/离服仍即时落盘，最坏只丢 5 分钟亲密度。
+    if (changed && ++mFlushTicks >= 5) {
+        mFlushTicks = 0;
+        mStore.save();
+    }
 
     for (auto* p : online) {
         auto links = mStore.forPlayer(p->getXuid());
