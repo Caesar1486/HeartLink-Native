@@ -20,6 +20,9 @@ public:
 
     [[nodiscard]] core::Link*       find(std::string const& xuid, std::string const& other);
     [[nodiscard]] std::vector<core::Link> forPlayer(std::string const& xuid) const;
+
+    // 全量视图：tick 里按“每条关系一次”遍历，避免按玩家遍历时反复扫全表（O(L) 而不是 O(P×L)）。
+    [[nodiscard]] std::unordered_map<std::string, core::Link> const& all() const { return mLinks; }
     [[nodiscard]] std::size_t       countFor(std::string const& xuid) const;
 
     bool upsert(core::Link const& link);
