@@ -35,8 +35,9 @@ LinkService::LinkService(std::filesystem::path root, infra::Log* log)
   mStore(mRoot / "data" / "links.json", log) {}
 
 void LinkService::reload() {
-    auto normalized = mConfigFile.load();
-    mConfig         = normalized.config;
+    auto normalized   = mConfigFile.load();
+    mConfig           = normalized.config;
+    mNextAccumulate   = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     mStore.load();
     if (mLog) {
         mLog->info("关系系统：上限 " + std::to_string(mConfig.maxPartners) + " 条/人，附近 " +
@@ -197,9 +198,11 @@ void LinkService::refreshBest(::Player& player) {
 }
 
 void LinkService::tick() {
+    // 按墙钟结算：ServerLevelTickEvent 每个维度各来一次，数 tick 会让一分钟缩成二十秒。
+    auto const now = std::chrono::steady_clock::now();
+    if (now < mNextAccumulate) return;
+    mNextAccumulate = now + std::chrono::seconds(60);
     if (!mConfig.enabled) return;
-    if (++mTicks < 1200) return; // 一分钟一次
-    mTicks = 0;
     auto level = ll::service::getLevel();
     if (!level) return;
     accumulate(*level);

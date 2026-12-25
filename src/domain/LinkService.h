@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -50,7 +51,7 @@ private:
     infra::LinkStore      mStore;
     infra::ItemGiver      mGiver;
     core::RelationConfig  mConfig;
-    int                   mTicks{0};
+    std::chrono::steady_clock::time_point mNextAccumulate{};
     int                   mFlushTicks{0};
 };
 
